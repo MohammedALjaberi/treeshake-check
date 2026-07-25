@@ -169,13 +169,15 @@ function analyzeModuleType(
   ];
 
   for (const { pattern, module, alternative } of problematicCJSImports) {
-    if (pattern.test(strippedContent)) {
-      const match = content.match(pattern);
-      const line = match
+    // Match on content — the module name between quotes is blanked in the
+    // stripped copy — then verify the position is real code (not a string
+    // or comment) against strippedContent.
+    const match = content.match(pattern);
+    if (match) {
+      if (match.index !== undefined && strippedContent[match.index] === " ") continue;
+      const line = match.index !== undefined
         ? content.substring(0, match.index).split("\n").length
         : 0;
-      // Skip if the match is inside a string / comment
-      if (match?.index !== undefined && strippedContent[match.index] === " ") continue;
 
       issues.push({
         type: "commonjs-module",

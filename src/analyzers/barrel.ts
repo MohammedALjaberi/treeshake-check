@@ -3,6 +3,7 @@ import * as walk from "acorn-walk";
 import { readFileSync } from "fs";
 import { basename, relative } from "path";
 import type { TreeShakingIssue, IssueSeverity } from "../types/index.js";
+import { stripLiteralsAndComments } from "../utils/strip-literals.js";
 
 /**
  * Analyzes files for barrel file patterns that can break tree-shaking
@@ -68,11 +69,18 @@ function analyzeBarrelContent(
       },
     });
   } catch {
-    // Fall back to regex-based detection for files that fail to parse
+    // Fall back to regex-based detection for files that fail to parse.
+    // Validate match positions against stripped content so re-exports inside
+    // comments or string literals aren't counted.
+    const strippedContent = stripLiteralsAndComments(content);
+    const inCode = (index: number | undefined): boolean =>
+      index === undefined || strippedContent[index] !== " ";
+
     const wildcardMatches = content.matchAll(
-      /export\s+\*\s+from\s+['"]([^'"]+)['"]/g,
+      /\bexport\s+\*\s*(?:as\s+[a-zA-Z_$][a-zA-Z0-9_$]*\s+)?from\s+['"]([^'"]+)['"]/g,
     );
     for (const match of wildcardMatches) {
+      if (!inCode(match.index)) continue;
       wildcardReexportCount++;
       reexportCount++;
       const line = content.substring(0, match.index).split("\n").length;
@@ -80,9 +88,10 @@ function analyzeBarrelContent(
     }
 
     const namedReexportMatches = content.matchAll(
-      /export\s+\{[^}]+\}\s+from\s+['"][^'"]+['"]/g,
+      /\bexport\s+\{[^}]+\}\s+from\s+['"][^'"]+['"]/g,
     );
-    for (const _match of namedReexportMatches) {
+    for (const match of namedReexportMatches) {
+      if (!inCode(match.index)) continue;
       reexportCount++;
     }
   }

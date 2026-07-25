@@ -1,11 +1,16 @@
 /**
  * Replace string literal contents, template literal contents, and comments
- * with whitespace (preserving newlines) so that regex-based analyzers don't
- * match patterns inside non-code regions.
+ * with whitespace (preserving newlines and byte offsets) so that regex-based
+ * analyzers don't match patterns inside non-code regions.
+ *
+ * The quote/backtick delimiters themselves are KEPT so that patterns like
+ * `require\s*\(\s*['"]...` still match on the stripped output — only the
+ * contents between delimiters are blanked.
  *
  * This is intentionally simple and covers the vast majority of real-world
  * JavaScript / TypeScript / JSX files. It doesn't handle every edge case
- * (e.g. tagged template literals), but false negatives are acceptable.
+ * (e.g. tagged template literals, regex literals), but false negatives are
+ * acceptable.
  */
 export function stripLiteralsAndComments(source: string): string {
   const out: string[] = [];
@@ -45,7 +50,7 @@ export function stripLiteralsAndComments(source: string): string {
 
     // ── Template literal (`) ─────────────────────────────────────────
     if (ch === "`") {
-      out.push(" "); // replace opening `
+      out.push("`"); // keep opening ` so delimiter-based regexes still match
       i++;
       let depth = 0;
       while (i < len) {
@@ -67,7 +72,7 @@ export function stripLiteralsAndComments(source: string): string {
           continue;
         }
         if (source[i] === "`" && depth === 0) {
-          out.push(" "); // replace closing `
+          out.push("`"); // keep closing `
           i++;
           break;
         }
@@ -80,7 +85,7 @@ export function stripLiteralsAndComments(source: string): string {
     // ── String literal (' or ") ──────────────────────────────────────
     if (ch === "'" || ch === '"') {
       const quote = ch;
-      out.push(" "); // replace opening quote
+      out.push(quote); // keep opening quote so delimiter-based regexes still match
       i++;
       while (i < len) {
         if (source[i] === "\\" && i + 1 < len) {
@@ -89,7 +94,7 @@ export function stripLiteralsAndComments(source: string): string {
           continue;
         }
         if (source[i] === quote) {
-          out.push(" "); // replace closing quote
+          out.push(quote); // keep closing quote
           i++;
           break;
         }

@@ -1,5 +1,4 @@
 import * as acorn from "acorn";
-import * as walk from "acorn-walk";
 import { readFileSync, existsSync } from "fs";
 import { join, relative } from "path";
 import type { TreeShakingIssue, IssueSeverity } from "../types/index.js";
@@ -29,10 +28,6 @@ const SIDE_EFFECT_CALLS = new Set([
   "confirm",
   "prompt",
 ]);
-
-// Bare import pattern: `import './file'` or `import 'polyfill'` (no specifiers)
-const BARE_IMPORT_REGEX =
-  /^\s*import\s+['"]([^'"]+)['"]\s*;?\s*$/gm;
 
 // Known CSS / style extensions that are expected bare imports
 const STYLE_EXTENSIONS = /\.(css|scss|sass|less|styl|stylus)$/;
@@ -110,7 +105,10 @@ function analyzeFileSideEffects(
     }
   }
 
-  // AST-based analysis for more complex patterns
+  // AST-based analysis for more complex patterns.
+  // IMPORTANT: only inspect statements that actually run on import — direct
+  // top-level statements plus statements inside top-level if/blocks (guarded
+  // side effects). Never descend into function bodies.
   try {
     const ast = acorn.parse(content, {
       ecmaVersion: "latest",
@@ -118,42 +116,46 @@ function analyzeFileSideEffects(
       locations: true,
     });
 
-    walk.simple(ast, {
-      ExpressionStatement(node: any) {
-        // Check for top-level function calls
-        if (node.expression.type === "CallExpression") {
-          const callee = node.expression.callee;
-          let calleeName = "";
+    const topLevelStatements: any[] = [];
+    collectTopLevelStatements((ast as any).body, topLevelStatements);
 
-          if (callee.type === "Identifier") {
-            calleeName = callee.name;
-          } else if (
-            callee.type === "MemberExpression" &&
-            callee.property.type === "Identifier"
-          ) {
-            calleeName = callee.property.name;
-          }
+    for (const node of topLevelStatements) {
+      if (node.type !== "ExpressionStatement") continue;
 
-          if (SIDE_EFFECT_CALLS.has(calleeName)) {
-            issues.push({
-              type: "side-effect",
-              severity: "high",
-              file: relPath,
-              line: node.loc?.start?.line,
-              pattern: `${calleeName}() at top level`,
-              description: `Top-level call to ${calleeName}() is a side effect that prevents tree-shaking.`,
-              estimatedImpact: 1000,
-              suggestion: {
-                title: "Move to an initialization function",
-                description: `Wrap ${calleeName}() call in an exported function.`,
-              },
-            });
-          }
+      // Check for top-level function calls
+      if (node.expression.type === "CallExpression") {
+        const callee = node.expression.callee;
+        let calleeName = "";
+
+        if (callee.type === "Identifier") {
+          calleeName = callee.name;
+        } else if (
+          callee.type === "MemberExpression" &&
+          callee.property.type === "Identifier"
+        ) {
+          calleeName = callee.property.name;
         }
-      },
-      AssignmentExpression(node: any) {
-        // Check for global assignments at top level
-        const left = node.left;
+
+        if (SIDE_EFFECT_CALLS.has(calleeName)) {
+          issues.push({
+            type: "side-effect",
+            severity: "high",
+            file: relPath,
+            line: node.loc?.start?.line,
+            pattern: `${calleeName}() at top level`,
+            description: `Top-level call to ${calleeName}() is a side effect that prevents tree-shaking.`,
+            estimatedImpact: 1000,
+            suggestion: {
+              title: "Move to an initialization function",
+              description: `Wrap ${calleeName}() call in an exported function.`,
+            },
+          });
+        }
+      }
+
+      // Check for global assignments at top level
+      if (node.expression.type === "AssignmentExpression") {
+        const left = node.expression.left;
         if (left.type === "MemberExpression") {
           const obj = left.object;
           if (
@@ -177,17 +179,19 @@ function analyzeFileSideEffects(
             });
           }
         }
-      },
-    });
+      }
+    }
   } catch {
     // AST parsing failed (likely TypeScript / JSX) — use regex fallback
-    // for side-effect function calls at top level
+    // for side-effect function calls at top level.
+    // Match against strippedContent so comments and strings can't produce
+    // false positives; line numbers are identical since newlines are kept.
     const topLevelCallRegex =
       /^(?:(?:export\s+)?(?:const|let|var)\s+\w+\s*=\s*)?(setTimeout|setInterval|addEventListener|fetch|alert|confirm|prompt)\s*\(/gm;
-    for (const match of content.matchAll(topLevelCallRegex)) {
+    for (const match of strippedContent.matchAll(topLevelCallRegex)) {
       const calleeName = match[1];
-      const line = content.substring(0, match.index).split("\n").length;
-      if (isTopLevel(content, match.index || 0)) {
+      const line = strippedContent.substring(0, match.index).split("\n").length;
+      if (isTopLevel(strippedContent, match.index || 0)) {
         issues.push({
           type: "side-effect",
           severity: "high",
@@ -207,11 +211,11 @@ function analyzeFileSideEffects(
     // Regex fallback for global assignments: window.X = ... / global.X = ...
     const globalAssignRegex =
       /^\s*(window|global|globalThis)\.([a-zA-Z_$][a-zA-Z0-9_$]*)\s*=/gm;
-    for (const match of content.matchAll(globalAssignRegex)) {
+    for (const match of strippedContent.matchAll(globalAssignRegex)) {
       const objName = match[1];
       const propName = match[2];
-      const line = content.substring(0, match.index).split("\n").length;
-      if (isTopLevel(content, match.index || 0)) {
+      const line = strippedContent.substring(0, match.index).split("\n").length;
+      if (isTopLevel(strippedContent, match.index || 0)) {
         issues.push({
           type: "side-effect",
           severity: "high",
@@ -277,18 +281,43 @@ function analyzeFileSideEffects(
 }
 
 /**
- * Check if a position in the content is at the top level (not inside a function)
+ * Collect statements that execute when the module is imported: direct
+ * top-level statements, plus statements inside top-level blocks and
+ * if-statement branches (guarded side effects still run on import).
+ * Function bodies are intentionally NOT descended into.
  */
-function isTopLevel(content: string, position: number): boolean {
-  const beforePos = content.substring(0, position);
+function collectTopLevelStatements(nodes: any[], out: any[]): void {
+  for (const node of nodes) {
+    if (!node) continue;
+    if (node.type === "BlockStatement") {
+      collectTopLevelStatements(node.body, out);
+    } else if (node.type === "IfStatement") {
+      collectTopLevelStatements(
+        [node.consequent, node.alternate].filter(Boolean),
+        out,
+      );
+    } else {
+      out.push(node);
+    }
+  }
+}
+
+/**
+ * Check if a position in the content is at the top level (not inside a
+ * function). Expects STRIPPED content (strings/comments blanked) so that
+ * braces inside literals don't skew the count.
+ */
+function isTopLevel(strippedContent: string, position: number): boolean {
+  const beforePos = strippedContent.substring(0, position);
 
   // Count braces to determine nesting level
   // This is a simplified heuristic
   const openBraces = (beforePos.match(/\{/g) || []).length;
   const closeBraces = (beforePos.match(/\}/g) || []).length;
 
-  // If roughly balanced, we're at top level
-  return Math.abs(openBraces - closeBraces) <= 1;
+  // Balanced braces → top level. (Depth 1 previously counted as top level,
+  // which falsely flagged code inside single function bodies.)
+  return openBraces === closeBraces;
 }
 
 /**

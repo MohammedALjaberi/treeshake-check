@@ -41,8 +41,10 @@ export async function analyzeProject(
     statsFile = getDefaultStatsPath(projectPath, bundler) || undefined;
   }
 
-  // Get files to analyze
-  const filePatterns = getBundlerFilePatterns(bundler);
+  // Get files to analyze (honor --include patterns when provided)
+  const filePatterns = config.include?.length
+    ? config.include
+    : getBundlerFilePatterns(bundler);
   const excludePatterns = [
     "**/node_modules/**",
     "**/dist/**",
@@ -100,17 +102,27 @@ export async function analyzeProject(
     return b.estimatedImpact - a.estimatedImpact;
   });
 
+  // Deduplicate issues reported by multiple analyzers for the same location.
+  // Runs after sorting so the most severe duplicate is the one kept.
+  const seen = new Set<string>();
+  const dedupedIssues = filteredIssues.filter((issue) => {
+    const key = `${issue.type}|${issue.file}|${issue.line ?? ""}|${issue.pattern}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+
   // Build summary
   const summary: AnalysisSummary = {
     projectPath,
     bundler,
-    totalIssues: filteredIssues.length,
-    criticalCount: filteredIssues.filter((i) => i.severity === "critical")
+    totalIssues: dedupedIssues.length,
+    criticalCount: dedupedIssues.filter((i) => i.severity === "critical")
       .length,
-    highCount: filteredIssues.filter((i) => i.severity === "high").length,
-    mediumCount: filteredIssues.filter((i) => i.severity === "medium").length,
-    lowCount: filteredIssues.filter((i) => i.severity === "low").length,
-    estimatedSavings: filteredIssues.reduce(
+    highCount: dedupedIssues.filter((i) => i.severity === "high").length,
+    mediumCount: dedupedIssues.filter((i) => i.severity === "medium").length,
+    lowCount: dedupedIssues.filter((i) => i.severity === "low").length,
+    estimatedSavings: dedupedIssues.reduce(
       (sum, i) => sum + i.estimatedImpact,
       0,
     ),
@@ -120,8 +132,8 @@ export async function analyzeProject(
 
   // Remove suggestions if not requested
   const reportIssues = showSuggestions
-    ? filteredIssues
-    : filteredIssues.map(
+    ? dedupedIssues
+    : dedupedIssues.map(
         ({ suggestion, ...issue }) => issue as TreeShakingIssue,
       );
 

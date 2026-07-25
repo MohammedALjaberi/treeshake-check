@@ -2,11 +2,7 @@ import * as acorn from "acorn";
 import * as walk from "acorn-walk";
 import { readFileSync, existsSync, statSync } from "fs";
 import { relative, dirname, resolve, join } from "path";
-import type {
-  TreeShakingIssue,
-  ModuleExport,
-  ModuleImport,
-} from "../types/index.js";
+import type { TreeShakingIssue } from "../types/index.js";
 import { stripLiteralsAndComments } from "../utils/strip-literals.js";
 
 // ── Module-level state for tsconfig path resolution ──────────────────────────
@@ -47,10 +43,10 @@ export async function analyzeUnusedExports(
   loadTsconfigPaths(projectPath);
 
   // Build complete export/import graph
-  const graph = buildExportGraph(files, projectPath);
+  const graph = buildExportGraph(files);
 
   // Find exports that are never imported
-  const unusedExports = findUnusedExports(graph, files, projectPath);
+  const unusedExports = findUnusedExports(graph);
 
   for (const { file, exportName, line } of unusedExports) {
     const relPath = relative(projectPath, file);
@@ -99,7 +95,7 @@ export async function analyzeUnusedExports(
   return issues;
 }
 
-function buildExportGraph(files: string[], projectPath: string): ExportGraph {
+function buildExportGraph(files: string[]): ExportGraph {
   const exports = new Map<string, Set<string>>();
   const imports = new Map<string, ImportRecord[]>();
 
@@ -277,9 +273,9 @@ function extractExportsAndImportsViaRegex(
     fileExports.add("default");
   }
 
-  // export const/let/var/function/class NAME
+  // export const/let/var/function/async function/class NAME
   const namedExportDeclRegex =
-    /\bexport\s+(?:const|let|var|function\*?|class|enum|abstract\s+class)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g;
+    /\bexport\s+(?:const|let|var|async\s+function\*?|function\*?|class|enum|abstract\s+class)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g;
   for (const match of strippedContent.matchAll(namedExportDeclRegex)) {
     if (!inCode(match.index)) continue;
     fileExports.add(match[1]);
@@ -321,15 +317,51 @@ function extractExportsAndImportsViaRegex(
     }
   }
 
-  // export * from './module'
-  const exportAllRegex = /\bexport\s+\*\s+from\s+['"]([^'"]+)['"]/g;
+  // export * from './module'  /  export * as ns from './module'
+  const exportAllRegex =
+    /\bexport\s+\*\s*(?:as\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s+)?from\s+['"]([^'"]+)['"]/g;
   for (const match of content.matchAll(exportAllRegex)) {
     if (!inCode(match.index)) continue;
-    fileExports.add(`* from ${match[1]}`);
+    // Namespace re-export exposes a named export; plain wildcard is opaque
+    fileExports.add(match[1] ? match[1] : `* from ${match[2]}`);
     fileImports.push({
       importedName: "*",
-      sourceFile: resolveImportPath(file, match[1]),
+      sourceFile: resolveImportPath(file, match[2]),
     });
+  }
+
+  // export type { A, B } or export type { A } from './module' (TS 3.8+)
+  const exportTypeBraceRegex =
+    /\bexport\s+type\s+\{([^}]+)\}(?:\s+from\s+['"]([^'"]+)['"])?/g;
+  for (const match of content.matchAll(exportTypeBraceRegex)) {
+    if (!inCode(match.index)) continue;
+    const names = match[1].split(",").map((s) =>
+      s
+        .trim()
+        .split(/\s+as\s+/)
+        .pop()!
+        .trim(),
+    );
+    for (const name of names) {
+      if (name) fileExports.add(name);
+    }
+    // Type re-export also consumes the source module's exports
+    if (match[2]) {
+      const localNames = match[1].split(",").map((s) =>
+        s
+          .trim()
+          .split(/\s+as\s+/)[0]
+          .trim(),
+      );
+      for (const localName of localNames) {
+        if (localName) {
+          fileImports.push({
+            importedName: localName,
+            sourceFile: resolveImportPath(file, match[2]),
+          });
+        }
+      }
+    }
   }
 
   // export type / export interface (TS-only, still counts as exports)
@@ -379,6 +411,38 @@ function extractExportsAndImportsViaRegex(
       importedName: "default",
       sourceFile: resolveImportPath(file, match[2]),
     });
+  }
+
+  // Mixed imports: import Default, { A, B } from './module'
+  //                import Default, * as ns from './module'
+  const mixedImportRegex =
+    /\bimport\s+(?!type\b)[a-zA-Z_$][a-zA-Z0-9_$]*\s*,\s*(?:\{([^}]+)\}|\*\s+as\s+[a-zA-Z_$][a-zA-Z0-9_$]*)\s+from\s+['"]([^'"]+)['"]/g;
+  for (const match of content.matchAll(mixedImportRegex)) {
+    if (!inCode(match.index)) continue;
+    const source = match[2];
+    const resolvedSource = resolveImportPath(file, source);
+    fileImports.push({ importedName: "default", sourceFile: resolvedSource });
+    if (match[1]) {
+      // Named specifiers alongside the default import
+      const names = match[1].split(",").map((s) => {
+        let name = s
+          .trim()
+          .split(/\s+as\s+/)[0]
+          .trim();
+        if (name.startsWith("type ")) {
+          name = name.slice(5).trim();
+        }
+        return name;
+      });
+      for (const name of names) {
+        if (name) {
+          fileImports.push({ importedName: name, sourceFile: resolvedSource });
+        }
+      }
+    } else {
+      // Namespace import alongside the default import uses all exports
+      fileImports.push({ importedName: "*", sourceFile: resolvedSource });
+    }
   }
 
   // import * as X from './module'
@@ -526,8 +590,6 @@ function findCircularDependencies(
 
 function findUnusedExports(
   graph: ExportGraph,
-  files: string[],
-  projectPath: string,
 ): Array<{ file: string; exportName: string; line: number }> {
   const unusedExports: Array<{
     file: string;
@@ -538,7 +600,7 @@ function findUnusedExports(
   // Collect all imported names across the codebase
   const allImports = new Map<string, Set<string>>(); // source file -> imported names
 
-  for (const [importingFile, fileImports] of graph.imports) {
+  for (const fileImports of graph.imports.values()) {
     for (const { importedName, sourceFile } of fileImports) {
       if (!allImports.has(sourceFile)) {
         allImports.set(sourceFile, new Set());
@@ -557,9 +619,7 @@ function findUnusedExports(
 
       // Check if this export is used
       const isUsed =
-        usedInFile.has(exportName) ||
-        usedInFile.has("*") || // namespace import uses all
-        (exportName === "default" && usedInFile.has("default"));
+        usedInFile.has(exportName) || usedInFile.has("*"); // namespace import uses all
 
       if (!isUsed) {
         unusedExports.push({

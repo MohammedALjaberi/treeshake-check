@@ -4,8 +4,15 @@ import { Command } from "commander";
 import chalk from "chalk";
 import ora from "ora";
 import { resolve } from "path";
+import { readFileSync } from "fs";
 import { analyzeProject } from "./cli/commands.js";
+import { formatBytes } from "./utils/format.js";
 import type { AnalysisConfig } from "./types/index.js";
+
+// Single source of truth for the version (works from dist/ after build)
+const pkg = JSON.parse(
+  readFileSync(new URL("../package.json", import.meta.url), "utf-8"),
+);
 
 const program = new Command();
 
@@ -14,7 +21,7 @@ program
   .description(
     "Analyze JavaScript/TypeScript React applications for tree-shaking issues",
   )
-  .version("1.0.3");
+  .version(pkg.version);
 
 program
   .command("analyze")
@@ -164,13 +171,15 @@ function printTextReport(report: any, config: AnalysisConfig): void {
     printIssues(highIssues, config.showSuggestions);
   }
 
-  if (mediumIssues.length > 0 && config.threshold === 0) {
+  // Issues here already passed the --threshold filter, so always print them —
+  // otherwise the summary counts wouldn't match the displayed issues.
+  if (mediumIssues.length > 0) {
     console.log(chalk.bold.blue("MEDIUM PRIORITY ISSUES"));
     console.log(chalk.blue("─".repeat(40)));
     printIssues(mediumIssues, config.showSuggestions);
   }
 
-  if (lowIssues.length > 0 && config.threshold === 0) {
+  if (lowIssues.length > 0) {
     console.log(chalk.bold.gray("LOW PRIORITY ISSUES"));
     console.log(chalk.gray("─".repeat(40)));
     printIssues(lowIssues, config.showSuggestions);
@@ -214,14 +223,6 @@ function getIssueTypeLabel(type: string): string {
     "wildcard-reexport": "Wildcard Re-export",
   };
   return labels[type] || type;
-}
-
-function formatBytes(bytes: number): string {
-  if (bytes === 0) return "0 B";
-  const k = 1024;
-  const sizes = ["B", "KB", "MB", "GB"];
-  const i = Math.floor(Math.log(bytes) / Math.log(k));
-  return `${parseFloat((bytes / Math.pow(k, i)).toFixed(1))} ${sizes[i]}`;
 }
 
 program.parse();
