@@ -99,6 +99,58 @@ describe("analyzeUnusedExports", () => {
     expect(cycles[0].severity).toBe("high");
   });
 
+  it("ignores cycles formed only by type-only or dynamic imports", async () => {
+    const issues = await analyze({
+      // Type-only edge a -> b (erased at compile time)
+      "src/a.ts": `import type { B } from "./b";\nexport const mkA = (b: B): number => b.x;`,
+      "src/b.ts": `import { mkA } from "./a";\nexport interface B { x: number }\nexport const useB = (): number => mkA({ x: 1 });`,
+      // Lazy edge routes -> page
+      "src/routes.ts": `export const routes = { page: (): Promise<unknown> => import("./page") };`,
+      "src/page.ts": `import { routes } from "./routes";\nexport default function Page(): unknown { return routes; }`,
+    });
+
+    expect(issues.filter((i) => i.type === "circular-dependency")).toHaveLength(0);
+  });
+
+  it("handles inline `type` modifiers and comments in specifier lists", async () => {
+    const issues = await analyze({
+      "src/types.ts": `export interface Cfg { a: string }\nexport const make = (): number => 1;`,
+      "src/barrel.ts": `export { type Cfg, make } from "./types";`,
+      "src/use.ts": [
+        `import {`,
+        `  type Cfg, // config shape`,
+        `  make /* factory */`,
+        `} from "./barrel";`,
+        `export const c = (x: Cfg): number => make();`,
+      ].join("\n"),
+    });
+
+    const flagged = issues
+      .filter((i) => i.type === "unused-export")
+      .map((i) => `${i.file}:${i.pattern}`);
+    expect(flagged).toEqual([expect.stringContaining("use.ts:export c")]);
+  });
+
+  it("resolves imports of .d.ts files", async () => {
+    const issues = await analyze({
+      "src/types.d.ts": `export interface Thing { a: string }`,
+      "src/use.ts": `import type { Thing } from "./types";\nexport const t = (x: Thing): string => x.a;`,
+    });
+
+    expect(issues.some((i) => i.file.includes("types.d.ts"))).toBe(false);
+  });
+
+  it("names `export const enum` correctly and reports the exact line", async () => {
+    const issues = await analyze({
+      "src/e.ts": `export const ab: number = 1;\nexport const enum Dir { Up }`,
+      "src/u.ts": `import { ab } from "./e";\nexport const q = ab;`,
+    });
+
+    const dir = issues.find((i) => i.pattern === "export Dir");
+    expect(dir?.line).toBe(2);
+    expect(issues.some((i) => i.pattern === "export enum")).toBe(false);
+  });
+
   it("treats namespace imports as using all exports", async () => {
     const issues = await analyze({
       "src/util.js": `export const a = 1;\nexport const b = 2;`,

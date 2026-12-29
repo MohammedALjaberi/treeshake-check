@@ -110,6 +110,44 @@ describe("analyzeSideEffects", () => {
     expect(issues.filter((i) => i.pattern.includes("fetch"))).toHaveLength(0);
   });
 
+  it("reports correct lines after blank lines", async () => {
+    const issues = await analyze({
+      "src/x.js": `export const a = 1;\n\nconsole.log("hi");\n\nimport "./polyfill";\n`,
+    });
+
+    expect(issues.find((i) => i.pattern === "console.")?.line).toBe(3);
+    expect(issues.find((i) => i.pattern === `import './polyfill'`)?.line).toBe(5);
+  });
+
+  it("finds a top-level match after one inside a function", async () => {
+    const issues = await analyze({
+      "src/y.js": `export function f() {\n  console.log(1);\n}\nconsole.log(2);\n`,
+    });
+
+    expect(issues.find((i) => i.pattern === "console.")?.line).toBe(4);
+  });
+
+  it("flags awaited and assigned top-level calls in both parse paths", async () => {
+    for (const [file, annotation] of [["src/z.js", ""], ["src/z.ts", ": unknown"]]) {
+      const issues = await analyze({
+        [file]: `export const cfg${annotation} = fetch("/a");\nawait fetch("/b");\n`,
+      });
+      project?.cleanup();
+      project = undefined;
+
+      const lines = issues.filter((i) => i.pattern === "fetch() at top level").map((i) => i.line);
+      expect(lines, file).toEqual([1, 2]);
+    }
+  });
+
+  it("does not double-report a global assignment as a generic window. pattern", async () => {
+    const issues = await analyze({
+      "src/g.js": `window.myLib = 1;\nexport const v = 1;`,
+    });
+
+    expect(issues.filter((i) => i.line === 1)).toHaveLength(1);
+  });
+
   it("flags bare polyfill imports as medium severity", async () => {
     const issues = await analyze({
       "src/polyfills.js": `import "core-js";\nexport const ready = true;`,

@@ -276,6 +276,34 @@ function analyzeESMImports(
     }
   }
 
+  // 1b. Named imports from a non-tree-shakeable (CJS) library still pull in the
+  //     whole thing: import { debounce } from 'lodash'. Reported as high, not
+  //     critical, so this new check doesn't flip existing CI runs to failing.
+  const namedImportRegex =
+    /\bimport\s+(?!type\b)(?:[a-zA-Z_$][a-zA-Z0-9_$]*\s*,\s*)?\{([^}]*)\}\s+from\s+['"]([^'"./][^'"]*)['"]/g;
+  for (const match of content.matchAll(namedImportRegex)) {
+    if (!isInCodeRegion(match.index)) continue;
+    const moduleName = match[2];
+    if (!Object.hasOwn(NON_TREESHAKEABLE_LIBRARIES, moduleName)) continue;
+    const info = NON_TREESHAKEABLE_LIBRARIES[moduleName];
+    const names = match[1].replace(/\s+/g, " ").trim();
+
+    issues.push({
+      type: "commonjs-module",
+      severity: "high",
+      file: relPath,
+      line: content.substring(0, match.index).split("\n").length,
+      pattern: `import { ${names} } from '${moduleName}'`,
+      description: `'${moduleName}' is CommonJS, so named imports from it still pull in the entire library (~${formatKB(info.estimatedSize)}).`,
+      estimatedImpact: info.estimatedSize,
+      suggestion: {
+        title: `Use ${info.alternative} instead`,
+        description: `Import from a tree-shakeable alternative or per-function subpaths.`,
+        code: `import { ${names} } from '${info.alternative}'`,
+      },
+    });
+  }
+
   // 2. Namespace (star) import of external packages: import * as X from 'library'
   const namespaceImportRegex =
     /\bimport\s+\*\s+as\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s+from\s+['"]([^'"./][^'"]*)['"]/g;

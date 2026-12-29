@@ -1,7 +1,7 @@
 import * as acorn from "acorn";
 import * as walk from "acorn-walk";
 import { readFileSync, existsSync, statSync } from "fs";
-import { relative, dirname, resolve, join } from "path";
+import { relative, dirname, resolve, join, extname } from "path";
 import type { TreeShakingIssue } from "../types/index.js";
 import { stripLiteralsAndComments } from "../utils/strip-literals.js";
 
@@ -22,6 +22,9 @@ const _tsconfigCache = new Map<
 interface ImportRecord {
   importedName: string;
   sourceFile: string;
+  // Type-only imports are erased and import() is lazy: neither forms a
+  // runtime cycle, but both still count as consuming the export.
+  kind?: "type" | "dynamic";
 }
 
 interface ExportGraph {
@@ -154,7 +157,10 @@ function buildExportGraph(files: string[]): ExportGraph {
           ExportAllDeclaration(node: any) {
             // export * from "..."
             if (node.source?.value) {
-              fileExports.add(`* from ${node.source.value}`);
+              // `export * as ns` exposes a named export; plain wildcard is opaque
+              fileExports.add(
+                node.exported?.name ?? `* from ${node.source.value}`,
+              );
 
               // Wildcard re-export counts as a namespace import from the source
               fileImports.push({
@@ -214,6 +220,7 @@ function buildExportGraph(files: string[]): ExportGraph {
               fileImports.push({
                 importedName: "*",
                 sourceFile: resolveImportPath(file, node.source.value),
+                kind: "dynamic",
               });
             }
           },
@@ -273,100 +280,52 @@ function extractExportsAndImportsViaRegex(
     fileExports.add("default");
   }
 
-  // export const/let/var/function/async function/class NAME
+  // export [declare] const/let/var/function/async function/class/enum NAME
   const namedExportDeclRegex =
-    /\bexport\s+(?:const|let|var|async\s+function\*?|function\*?|class|enum|abstract\s+class)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g;
+    /\bexport\s+(?:declare\s+)?(?:const\s+enum|const|let|var|async\s+function\*?|function\*?|class|enum|abstract\s+class)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g;
   for (const match of strippedContent.matchAll(namedExportDeclRegex)) {
     if (!inCode(match.index)) continue;
     fileExports.add(match[1]);
   }
 
-  // export { A, B, C } or export { A, B } from './module'
+  // export [type] { A, type B as C } [from './module']
   // Run on content but validate position against strippedContent
   const exportBraceRegex =
-    /\bexport\s+\{([^}]+)\}(?:\s+from\s+['"]([^'"]+)['"])?/g;
+    /\bexport\s+(type\s+)?\{([^}]+)\}(?:\s+from\s+['"]([^'"]+)['"])?/g;
   for (const match of content.matchAll(exportBraceRegex)) {
     if (!inCode(match.index)) continue;
-    const names = match[1].split(",").map((s) =>
-      s
-        .trim()
-        .split(/\s+as\s+/)
-        .pop()!
-        .trim(),
-    );
-    for (const name of names) {
-      if (name) fileExports.add(name);
-    }
+    const specs = parseSpecifiers(match[2]);
+    for (const { exported } of specs) fileExports.add(exported);
     // Re-export also creates an import from the source
-    if (match[2]) {
-      const source = match[2];
-      const localNames = match[1].split(",").map((s) =>
-        s
-          .trim()
-          .split(/\s+as\s+/)[0]
-          .trim(),
-      );
-      for (const localName of localNames) {
-        if (localName) {
-          fileImports.push({
-            importedName: localName,
-            sourceFile: resolveImportPath(file, source),
-          });
-        }
+    if (match[3]) {
+      const sourceFile = resolveImportPath(file, match[3]);
+      for (const { local, isType } of specs) {
+        fileImports.push({
+          importedName: local,
+          sourceFile,
+          kind: match[1] || isType ? "type" : undefined,
+        });
       }
     }
   }
 
-  // export * from './module'  /  export * as ns from './module'
+  // export [type] * from './module'  /  export * as ns from './module'
   const exportAllRegex =
-    /\bexport\s+\*\s*(?:as\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s+)?from\s+['"]([^'"]+)['"]/g;
+    /\bexport\s+(type\s+)?\*\s*(?:as\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s+)?from\s+['"]([^'"]+)['"]/g;
   for (const match of content.matchAll(exportAllRegex)) {
     if (!inCode(match.index)) continue;
     // Namespace re-export exposes a named export; plain wildcard is opaque
-    fileExports.add(match[1] ? match[1] : `* from ${match[2]}`);
+    fileExports.add(match[2] ? match[2] : `* from ${match[3]}`);
     fileImports.push({
       importedName: "*",
-      sourceFile: resolveImportPath(file, match[2]),
+      sourceFile: resolveImportPath(file, match[3]),
+      kind: match[1] ? "type" : undefined,
     });
   }
 
-  // export type { A, B } or export type { A } from './module' (TS 3.8+)
-  const exportTypeBraceRegex =
-    /\bexport\s+type\s+\{([^}]+)\}(?:\s+from\s+['"]([^'"]+)['"])?/g;
-  for (const match of content.matchAll(exportTypeBraceRegex)) {
-    if (!inCode(match.index)) continue;
-    const names = match[1].split(",").map((s) =>
-      s
-        .trim()
-        .split(/\s+as\s+/)
-        .pop()!
-        .trim(),
-    );
-    for (const name of names) {
-      if (name) fileExports.add(name);
-    }
-    // Type re-export also consumes the source module's exports
-    if (match[2]) {
-      const localNames = match[1].split(",").map((s) =>
-        s
-          .trim()
-          .split(/\s+as\s+/)[0]
-          .trim(),
-      );
-      for (const localName of localNames) {
-        if (localName) {
-          fileImports.push({
-            importedName: localName,
-            sourceFile: resolveImportPath(file, match[2]),
-          });
-        }
-      }
-    }
-  }
-
-  // export type / export interface (TS-only, still counts as exports)
+  // export [declare] type / interface NAME (TS-only, still counts as exports)
   const tsExportTypeRegex =
-    /\bexport\s+(?:type|interface)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g;
+    /\bexport\s+(?:declare\s+)?(?:type|interface)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/g;
   for (const match of strippedContent.matchAll(tsExportTypeRegex)) {
     if (!inCode(match.index)) continue;
     fileExports.add(match[1]);
@@ -374,42 +333,33 @@ function extractExportsAndImportsViaRegex(
 
   // ── Imports ────────────────────────────────────────────────────────
 
-  // import { A, B } from './module' (including inline type imports)
-  // Now also matches: import { type A, B } from './module'
+  // import [type] { A, type B as C } from './module'
   const namedImportRegex =
-    /\bimport\s+(?!type\s*\{)(?!type\s+[a-zA-Z])\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/g;
+    /\bimport\s+(type\s+)?\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/g;
   for (const match of content.matchAll(namedImportRegex)) {
     if (!inCode(match.index)) continue;
-    const source = match[2];
-    const names = match[1].split(",").map((s) => {
-      let name = s
-        .trim()
-        .split(/\s+as\s+/)[0]
-        .trim();
-      // Handle inline type imports: import { type Foo, Bar } from '...'
-      if (name.startsWith("type ")) {
-        name = name.slice(5).trim();
-      }
-      return name;
-    });
-    for (const name of names) {
-      if (name) {
-        fileImports.push({
-          importedName: name,
-          sourceFile: resolveImportPath(file, source),
-        });
-      }
+    const specs = parseSpecifiers(match[2]);
+    // Erased entirely when every specifier is a type
+    const typeOnly = !!match[1] || (specs.length > 0 && specs.every((sp) => sp.isType));
+    const sourceFile = resolveImportPath(file, match[3]);
+    for (const { local } of specs) {
+      fileImports.push({
+        importedName: local,
+        sourceFile,
+        kind: typeOnly ? "type" : undefined,
+      });
     }
   }
 
-  // import X from './module' (default import, skip 'import type')
+  // import [type] X from './module' (default import)
   const defaultImportRegex =
-    /\bimport\s+(?!type\b)([a-zA-Z_$][a-zA-Z0-9_$]*)\s+from\s+['"]([^'"]+)['"]/g;
+    /\bimport\s+(type\s+)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s+from\s+['"]([^'"]+)['"]/g;
   for (const match of content.matchAll(defaultImportRegex)) {
     if (!inCode(match.index)) continue;
     fileImports.push({
       importedName: "default",
-      sourceFile: resolveImportPath(file, match[2]),
+      sourceFile: resolveImportPath(file, match[3]),
+      kind: match[1] ? "type" : undefined,
     });
   }
 
@@ -419,25 +369,12 @@ function extractExportsAndImportsViaRegex(
     /\bimport\s+(?!type\b)[a-zA-Z_$][a-zA-Z0-9_$]*\s*,\s*(?:\{([^}]+)\}|\*\s+as\s+[a-zA-Z_$][a-zA-Z0-9_$]*)\s+from\s+['"]([^'"]+)['"]/g;
   for (const match of content.matchAll(mixedImportRegex)) {
     if (!inCode(match.index)) continue;
-    const source = match[2];
-    const resolvedSource = resolveImportPath(file, source);
+    const resolvedSource = resolveImportPath(file, match[2]);
     fileImports.push({ importedName: "default", sourceFile: resolvedSource });
     if (match[1]) {
       // Named specifiers alongside the default import
-      const names = match[1].split(",").map((s) => {
-        let name = s
-          .trim()
-          .split(/\s+as\s+/)[0]
-          .trim();
-        if (name.startsWith("type ")) {
-          name = name.slice(5).trim();
-        }
-        return name;
-      });
-      for (const name of names) {
-        if (name) {
-          fileImports.push({ importedName: name, sourceFile: resolvedSource });
-        }
+      for (const { local } of parseSpecifiers(match[1])) {
+        fileImports.push({ importedName: local, sourceFile: resolvedSource });
       }
     } else {
       // Namespace import alongside the default import uses all exports
@@ -445,51 +382,15 @@ function extractExportsAndImportsViaRegex(
     }
   }
 
-  // import * as X from './module'
+  // import [type] * as X from './module'
   const namespaceImportRegex =
-    /\bimport\s+\*\s+as\s+[a-zA-Z_$][a-zA-Z0-9_$]*\s+from\s+['"]([^'"]+)['"]/g;
+    /\bimport\s+(type\s+)?\*\s+as\s+[a-zA-Z_$][a-zA-Z0-9_$]*\s+from\s+['"]([^'"]+)['"]/g;
   for (const match of content.matchAll(namespaceImportRegex)) {
     if (!inCode(match.index)) continue;
     fileImports.push({
       importedName: "*",
-      sourceFile: resolveImportPath(file, match[1]),
-    });
-  }
-
-  // ── Type Imports (TypeScript) ──────────────────────────────────────
-  // import type { X, Y } from './module'
-  const typeNamedImportRegex =
-    /\bimport\s+type\s+\{([^}]+)\}\s+from\s+['"]([^'"]+)['"]/g;
-  for (const match of content.matchAll(typeNamedImportRegex)) {
-    if (!inCode(match.index)) continue;
-    const source = match[2];
-    const names = match[1].split(",").map((s) =>
-      s
-        .trim()
-        .split(/\s+as\s+/)[0]
-        .trim(),
-    );
-    for (const name of names) {
-      if (name) {
-        fileImports.push({
-          importedName: name,
-          sourceFile: resolveImportPath(file, source),
-        });
-      }
-    }
-  }
-
-  // import type X from './module'
-  const typeDefaultImportRegex =
-    /\bimport\s+type\s+([a-zA-Z_$][a-zA-Z0-9_$]*)\s+from\s+['"]([^'"]+)['"]/g;
-  for (const match of content.matchAll(typeDefaultImportRegex)) {
-    if (!inCode(match.index)) continue;
-    // Skip if this was already matched by the named type import regex
-    const afterType = content.slice(match.index! + "import type ".length);
-    if (afterType.trimStart().startsWith("{")) continue;
-    fileImports.push({
-      importedName: "default",
       sourceFile: resolveImportPath(file, match[2]),
+      kind: match[1] ? "type" : undefined,
     });
   }
 
@@ -501,6 +402,7 @@ function extractExportsAndImportsViaRegex(
     fileImports.push({
       importedName: "*",
       sourceFile: resolveImportPath(file, match[1]),
+      kind: "dynamic",
     });
   }
 
@@ -517,6 +419,29 @@ function extractExportsAndImportsViaRegex(
 }
 
 /**
+ * Parse the inside of an import/export `{ ... }` clause into specifiers,
+ * dropping comments and understanding inline `type` modifiers.
+ */
+function parseSpecifiers(
+  list: string,
+): Array<{ local: string; exported: string; isType: boolean }> {
+  return list
+    .replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((s) => {
+      // `type as x` imports a binding literally named "type"
+      const isType = /^type\s+(?!as\b)/.test(s);
+      const [local, exported = local] = s
+        .replace(/^type\s+(?!as\b)/, "")
+        .split(/\s+as\s+/)
+        .map((part) => part.trim());
+      return { local, exported, isType };
+    });
+}
+
+/**
  * Detect circular dependencies in the import graph using DFS
  */
 function findCircularDependencies(
@@ -530,9 +455,9 @@ function findCircularDependencies(
 
   for (const [file, fileImports] of graph.imports) {
     const deps = new Set<string>();
-    for (const { sourceFile } of fileImports) {
-      // Only include local files (not node_modules / bare specifiers)
-      if (fileSet.has(sourceFile)) {
+    for (const { sourceFile, kind } of fileImports) {
+      // Only static runtime imports of local files (not node_modules / bare specifiers)
+      if (!kind && fileSet.has(sourceFile)) {
         deps.add(sourceFile);
       }
     }
@@ -634,7 +559,22 @@ function findUnusedExports(
   return unusedExports;
 }
 
-const RESOLVE_EXTENSIONS = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".mts"];
+const RESOLVE_EXTENSIONS = [
+  ".ts",
+  ".tsx",
+  ".d.ts",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".mts",
+];
+
+// TS convention: the emitted extension in an import maps to a source on disk
+const TS_SOURCE_EXTENSIONS: Record<string, string[]> = {
+  ".js": [".ts", ".tsx", ".d.ts"],
+  ".jsx": [".tsx"],
+  ".mjs": [".mts", ".d.mts"],
+};
 
 function resolveImportPath(fromFile: string, importPath: string): string {
   // Handle relative imports
@@ -663,17 +603,11 @@ function resolveImportPath(fromFile: string, importPath: string): string {
       }
     }
 
-    // 3. TypeScript convention: .js/.jsx in import maps to .ts/.tsx on disk
-    if (resolved.endsWith(".js")) {
-      const base = resolved.slice(0, -3);
-      for (const ext of [".ts", ".tsx", ".js"]) {
-        if (existsSync(base + ext)) return base + ext;
-      }
-    } else if (resolved.endsWith(".jsx")) {
-      const base = resolved.slice(0, -4);
-      for (const ext of [".tsx", ".jsx"]) {
-        if (existsSync(base + ext)) return base + ext;
-      }
+    // 3. TypeScript convention: .js/.jsx/.mjs in import maps to .ts/.tsx/.mts on disk
+    const ext = extname(resolved);
+    for (const sourceExt of TS_SOURCE_EXTENSIONS[ext] ?? []) {
+      const candidate = resolved.slice(0, -ext.length) + sourceExt;
+      if (existsSync(candidate)) return candidate;
     }
 
     // 4. Try as a directory with index file (e.g. ./components -> ./components/index.ts)
@@ -711,7 +645,8 @@ function resolveIndexFile(dirPath: string): string | null {
 }
 
 function isEntryPoint(file: string, projectPath: string): boolean {
-  const relPath = relative(projectPath, file).toLowerCase();
+  // Normalize Windows separators so the "/"-based patterns below match
+  const relPath = relative(projectPath, file).replace(/\\/g, "/").toLowerCase();
 
   // Common entry point patterns
   const entryPatterns = [
@@ -757,12 +692,17 @@ function isEntryPoint(file: string, projectPath: string): boolean {
 
 function getExportLine(file: string, exportName: string): number {
   try {
-    const content = readFileSync(file, "utf-8");
-    const lines = content.split("\n");
+    // Stripped so names inside strings/comments don't match; lines are preserved
+    const lines = stripLiteralsAndComments(readFileSync(file, "utf-8")).split(
+      "\n",
+    );
+    // Whole-identifier match, so `a` doesn't hit `export const ab`
+    const pattern = new RegExp(
+      `\\bexport\\b.*(?<![\\w$])${exportName.replace(/\$/g, "\\$")}(?![\\w$])`,
+    );
 
     for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      if (line.includes(`export`) && line.includes(exportName)) {
+      if (pattern.test(lines[i])) {
         return i + 1;
       }
     }

@@ -77,6 +77,25 @@ describe("analyzeModuleTypes", () => {
     expect(issue).toBeDefined();
   });
 
+  it("flags named imports from a CJS library as high, but not type-only or subpath imports", async () => {
+    const issues = await analyze({
+      "src/a.ts": [
+        `import { debounce, throttle } from "lodash";`,
+        `import type { DebouncedFunc } from "lodash";`,
+        `import chunk from "lodash/chunk";`,
+        `export const f: DebouncedFunc<() => void> = debounce(throttle(chunk), 1);`,
+      ].join("\n"),
+    });
+
+    const lodash = issues.filter((i) => i.pattern.includes("lodash"));
+    expect(lodash).toHaveLength(1);
+    expect(lodash[0]).toMatchObject({
+      severity: "high",
+      line: 1,
+      pattern: `import { debounce, throttle } from 'lodash'`,
+    });
+  });
+
   it("flags namespace import of a large library with subpaths", async () => {
     const issues = await analyze({
       "src/icons.js": `import * as Icons from "react-icons";\nexport const Icon = Icons.FaBeer;`,

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-import { Command } from "commander";
+import { Command, InvalidArgumentError, Option } from "commander";
 import chalk from "chalk";
 import ora from "ora";
 import { resolve } from "path";
@@ -13,6 +13,18 @@ import type { AnalysisConfig } from "./types/index.js";
 const pkg = JSON.parse(
   readFileSync(new URL("../package.json", import.meta.url), "utf-8"),
 );
+
+const BUNDLERS = ["vite", "webpack", "rollup", "esbuild"];
+const OUTPUT_FORMATS = ["text", "json"];
+
+// NaN would make the threshold filter drop every issue and silently pass CI
+function parseThreshold(value: string): number {
+  const bytes = Number(value);
+  if (!Number.isFinite(bytes) || bytes < 0) {
+    throw new InvalidArgumentError("Must be a non-negative number of bytes.");
+  }
+  return bytes;
+}
 
 const program = new Command();
 
@@ -27,13 +39,21 @@ program
   .command("analyze")
   .description("Analyze a project for tree-shaking issues")
   .argument("[path]", "Path to the project directory", ".")
-  .option(
-    "-b, --bundler <type>",
-    "Force bundler type (vite|webpack|rollup|esbuild)",
+  .addOption(
+    new Option("-b, --bundler <type>", "Force bundler type").choices(BUNDLERS),
   )
   .option("-s, --stats <file>", "Path to bundle stats/metafile")
-  .option("-o, --output <format>", "Output format (text|json)", "text")
-  .option("-t, --threshold <bytes>", "Minimum size to report (bytes)", "0")
+  .addOption(
+    new Option("-o, --output <format>", "Output format")
+      .choices(OUTPUT_FORMATS)
+      .default("text"),
+  )
+  .option(
+    "-t, --threshold <bytes>",
+    "Minimum size to report (bytes)",
+    parseThreshold,
+    0,
+  )
   .option("--no-suggestions", "Hide fix suggestions")
   .option("-i, --include <patterns...>", "Glob patterns to include")
   .option("-e, --exclude <patterns...>", "Glob patterns to exclude")
@@ -47,7 +67,7 @@ program
         ? resolve(process.cwd(), options.stats)
         : undefined,
       outputFormat: options.output,
-      threshold: parseInt(options.threshold, 10),
+      threshold: options.threshold,
       showSuggestions: options.suggestions !== false,
       include: options.include,
       exclude: options.exclude,
@@ -65,14 +85,15 @@ program
         printTextReport(report, config);
       }
 
-      // Exit with error code if critical issues found
+      // Exit with error code if critical issues found. exitCode, not exit():
+      // exit() kills the process before piped stdout drains, truncating JSON.
       if (report.summary.criticalCount > 0) {
-        process.exit(1);
+        process.exitCode = 1;
       }
     } catch (error) {
       spinner.fail("Analysis failed");
       console.error(chalk.red((error as Error).message));
-      process.exit(1);
+      process.exitCode = 1;
     }
   });
 
@@ -80,20 +101,29 @@ program
   .command("report")
   .description("Generate report from existing bundle stats file")
   .argument("<stats-file>", "Path to the bundle stats/metafile")
-  .option(
-    "-b, --bundler <type>",
-    "Bundler type (vite|webpack|rollup|esbuild)",
-    "webpack",
+  .addOption(
+    new Option("-b, --bundler <type>", "Bundler type")
+      .choices(BUNDLERS)
+      .default("webpack"),
   )
-  .option("-o, --output <format>", "Output format (text|json)", "text")
-  .option("-t, --threshold <bytes>", "Minimum size to report (bytes)", "0")
+  .addOption(
+    new Option("-o, --output <format>", "Output format")
+      .choices(OUTPUT_FORMATS)
+      .default("text"),
+  )
+  .option(
+    "-t, --threshold <bytes>",
+    "Minimum size to report (bytes)",
+    parseThreshold,
+    0,
+  )
   .action(async (statsFile: string, options: any) => {
     const config: AnalysisConfig = {
       projectPath: process.cwd(),
       bundler: options.bundler,
       statsFile: resolve(process.cwd(), statsFile),
       outputFormat: options.output,
-      threshold: parseInt(options.threshold, 10),
+      threshold: options.threshold,
       showSuggestions: true,
     };
 
@@ -111,7 +141,7 @@ program
     } catch (error) {
       spinner.fail("Analysis failed");
       console.error(chalk.red((error as Error).message));
-      process.exit(1);
+      process.exitCode = 1;
     }
   });
 
